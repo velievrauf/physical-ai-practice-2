@@ -174,35 +174,59 @@ def find_final_checkpoint(log_dir: str) -> str | None:
 
 
 def read_last_mean_reward(log_dir: str) -> dict:
-    """Читает последнее значение mean_reward из TensorBoard-логов RSL-RL."""
-    info = {"mean_reward": None, "tag": None, "all_scalar_tags": []}
+    """Читает последнее значение mean_reward из TensorBoard-логов RSL-RL.
+
+    Поддерживает несколько файлов событий (например, после возобновления
+    обучения из чекпоинта) и выбирает значение с наибольшим шагом.
+    """
+    info = {"mean_reward": None, "tag": None, "all_scalar_tags": [], "files": []}
     try:
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
     except Exception as exc:  # pragma: no cover
         info["error"] = f"tensorboard import failed: {exc}"
         return info
 
-    files = glob.glob(os.path.join(log_dir, "events.out.tfevents.*"))
+    files = sorted(
+        glob.glob(os.path.join(log_dir, "events.out.tfevents.*")),
+        key=os.path.getmtime,
+    )
+    info["files"] = files
     if not files:
         info["error"] = "no tensorboard event files found"
         return info
 
-    ea = EventAccumulator(log_dir, size_guidance={"scalars": 0})
-    ea.Reload()
-    tags = list(ea.Tags().get("scalars", []))
-    info["all_scalar_tags"] = tags
+    all_tags = set()
+    best = None  # (step, wall_time, value, tag, file)
+    for fp in files:
+        try:
+            ea = EventAccumulator(fp, size_guidance={"scalars": 0})
+            ea.Reload()
+            tags = list(ea.Tags().get("scalars", []))
+            all_tags.update(tags)
+            candidates = [t for t in tags if t.lower().endswith("mean_reward")]
+            if not candidates:
+                candidates = [t for t in tags if "mean_reward" in t.lower()]
+            if not candidates:
+                candidates = [t for t in tags if "reward" in t.lower()]
+            if not candidates:
+                continue
+            tag = candidates[0]
+            events = ea.Scalars(tag)
+            if not events:
+                continue
+            last = events[-1]
+            cand = (int(last.step), float(last.wall_time), float(last.value), tag, fp)
+            if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+                best = cand
+        except Exception as exc:  # pragma: no cover
+            info.setdefault("errors", []).append(f"{fp}: {exc}")
 
-    candidates = [t for t in tags if t.lower().endswith("mean_reward")]
-    if not candidates:
-        candidates = [t for t in tags if "mean_reward" in t.lower()]
-    if not candidates:
-        candidates = [t for t in tags if "reward" in t.lower()]
-    if candidates:
-        tag = candidates[0]
-        events = ea.Scalars(tag)
-        info["tag"] = tag
-        info["mean_reward"] = float(events[-1].value) if events else None
-        info["num_logged_values"] = len(events)
+    info["all_scalar_tags"] = sorted(all_tags)
+    if best is not None:
+        info["tag"] = best[3]
+        info["mean_reward"] = best[2]
+        info["step"] = best[0]
+        info["source_file"] = best[4]
     else:
         info["error"] = "mean_reward scalar tag not found"
     return info
@@ -271,11 +295,36 @@ def stage_train(exp_name: str, exp_cfg: dict) -> dict:
 
     runner = OnPolicyRunner(brax_env, runner_cfg, log_dir, device=device)
 
+    # Автоматическое возобновление, если в logs/<exp>/ уже есть чекпоинт
+    # (например, после аварийного завершения из-за NaN в среде).
+    resume_path = find_final_checkpoint(log_dir)
+    resume_iter = _iter_num(resume_path) if resume_path else -1
+    already_finished = resume_iter >= exp_cfg["max_iters"] - 1
+    resumed_from = None
+
+    if resume_path and not already_finished:
+        print(f"Возобновление обучения из чекпоинта: {resume_path} (итерация {resume_iter})", flush=True)
+        runner.load(resume_path, map_location=device)
+        resumed_from = resume_path
+
+    if already_finished:
+        print(
+            f"Обучение уже завершено: найден финальный чекпоинт {resume_path} "
+            f"(итерация {resume_iter} >= {exp_cfg['max_iters'] - 1})",
+            flush=True,
+        )
+        remaining_iters = 0
+    else:
+        start_iter = runner.current_learning_iteration if resumed_from else 0
+        remaining_iters = max(0, exp_cfg["max_iters"] - start_iter)
+        print(f"Итераций к выполнению в этой сессии: {remaining_iters}", flush=True)
+
     t_start = time.time()
-    runner.learn(
-        num_learning_iterations=exp_cfg["max_iters"],
-        init_at_random_ep_len=False,
-    )
+    if remaining_iters > 0:
+        runner.learn(
+            num_learning_iterations=remaining_iters,
+            init_at_random_ep_len=False,
+        )
     elapsed = time.time() - t_start
 
     ckpt = find_final_checkpoint(log_dir)
@@ -294,6 +343,8 @@ def stage_train(exp_name: str, exp_cfg: dict) -> dict:
         "learning_rate": runner_cfg.get("algorithm", {}).get("learning_rate"),
         "train_time_sec": elapsed,
         "train_time_min": elapsed / 60.0,
+        "resumed_from": resumed_from,
+        "iterations_run_this_session": remaining_iters,
         "log_dir": log_dir,
         "final_checkpoint": ckpt,
         "final_mean_reward": reward_info.get("mean_reward"),

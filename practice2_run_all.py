@@ -8,6 +8,11 @@
 Colab выводятся только компактные строки прогресса (итерация и mean_reward),
 чтобы не перегружать вывод ячейки тысячами строк.
 
+Если среда вернула NaN в награде (ValueError: The rewards returned by the
+environment contain NaN values), обучение автоматически возобновляется из
+последнего сохранённого чекпоинта (см. авто-возобновление в
+practice2_experiments.py).
+
 Пример:
     python practice2_run_all.py --experiments baseline scale box_target_strong qpos_strong no_floor_strong
 """
@@ -55,7 +60,7 @@ def _tail(log_path: str, n_lines: int = 40) -> str:
         return ""
 
 
-def run_stage(exp_name: str, stage: str, episodes: int = 10) -> None:
+def _run_attempt(exp_name: str, stage: str, episodes: int) -> tuple[int, str, float]:
     cmd = [
         sys.executable,
         "-u",
@@ -77,12 +82,15 @@ def run_stage(exp_name: str, stage: str, episodes: int = 10) -> None:
     print("#" * 78, flush=True)
 
     started = time.time()
-    with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
-        lf.write(f"CMD: {' '.join(cmd)}\n\n")
+    start_pos = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+    with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+        lf.write(
+            f"\n\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\nCMD: {' '.join(cmd)}\n\n"
+        )
         lf.flush()
         proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
 
-        pos = 0
+        pos = start_pos
         last_summary = ""
         last_print = 0.0
         while proc.poll() is None:
@@ -109,10 +117,28 @@ def run_stage(exp_name: str, stage: str, episodes: int = 10) -> None:
         f"время {elapsed:.1f} с ({elapsed / 60:.1f} мин)",
         flush=True,
     )
+    return rc, log_path, elapsed
 
-    if rc != 0:
+
+def run_stage(exp_name: str, stage: str, episodes: int = 10, max_retries: int = 8) -> None:
+    attempt = 0
+    while True:
+        attempt += 1
+        rc, log_path, _ = _run_attempt(exp_name, stage, episodes)
+        tail = _tail(log_path, 80)
+        if rc == 0:
+            break
+        is_nan = "contain NaN values" in tail or "NaN values" in tail
+        if stage == "train" and is_nan and attempt < max_retries:
+            print(
+                f"[run_all] {exp_name}/train: среда вернула NaN (попытка {attempt}/{max_retries}). "
+                "Возобновляю обучение из последнего чекпоинта.",
+                flush=True,
+            )
+            time.sleep(3)
+            continue
         print(f"--- хвост лога {log_path} ---", flush=True)
-        print(_tail(log_path, 80), flush=True)
+        print(tail, flush=True)
         raise SystemExit(f"Стадия {stage} эксперимента {exp_name} завершилась с ошибкой {rc}")
 
     if stage == "eval":
@@ -129,6 +155,7 @@ def main() -> None:
     )
     parser.add_argument("--episodes", type=int, default=10)
     parser.add_argument("--force", action="store_true", help="Перезапускать даже при наличии результатов")
+    parser.add_argument("--max_retries", type=int, default=8)
     args = parser.parse_args()
 
     os.makedirs(RESULTS_DIR, exist_ok=True)
@@ -137,12 +164,12 @@ def main() -> None:
         eval_json = os.path.join(RESULTS_DIR, f"{exp_name}_eval.json")
 
         if args.force or not os.path.exists(train_json):
-            run_stage(exp_name, "train", args.episodes)
+            run_stage(exp_name, "train", args.episodes, args.max_retries)
         else:
             print(f"[run_all] {exp_name}: train уже готов, пропускаем", flush=True)
 
         if args.force or not os.path.exists(eval_json):
-            run_stage(exp_name, "eval", args.episodes)
+            run_stage(exp_name, "eval", args.episodes, args.max_retries)
         else:
             print(f"[run_all] {exp_name}: eval уже готов, пропускаем", flush=True)
 
