@@ -5,9 +5,30 @@ from __future__ import annotations
 import json
 import os
 
-from practice2_experiments import EXPERIMENTS, RESULTS_DIR
+RESULTS_DIR = os.environ.get("P2_RESULTS_DIR", "results")
 
 ORDER = ["baseline", "scale", "box_target_strong", "qpos_strong", "no_floor_strong", "smoke"]
+
+EXPERIMENTS = {
+    "baseline": {"code_change": "—", "num_envs": 4096, "max_iters": 1001},
+    "scale": {"code_change": "MAX_ITERS = 500 (вместо 1001)", "num_envs": 4096, "max_iters": 500},
+    "box_target_strong": {
+        "code_change": "env_cfg.reward_config.scales.box_target = 40.0",
+        "num_envs": 4096,
+        "max_iters": 1001,
+    },
+    "qpos_strong": {
+        "code_change": "env_cfg.reward_config.scales.robot_target_qpos = 30.0",
+        "num_envs": 4096,
+        "max_iters": 1001,
+    },
+    "no_floor_strong": {
+        "code_change": "env_cfg.reward_config.scales.no_floor_collision = 2.5",
+        "num_envs": 4096,
+        "max_iters": 1001,
+    },
+    "smoke": {"code_change": "smoke test: NUM_ENVS=4096, MAX_ITERS=3", "num_envs": 4096, "max_iters": 3},
+}
 
 
 def load_json(path: str):

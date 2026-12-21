@@ -21,7 +21,17 @@ import subprocess
 import sys
 import time
 
-from practice2_experiments import EXPERIMENTS, LOGS_DIR, RESULTS_DIR
+EXPERIMENT_NAMES = [
+    "baseline",
+    "scale",
+    "box_target_strong",
+    "qpos_strong",
+    "no_floor_strong",
+    "smoke",
+]
+
+LOGS_DIR = os.environ.get("P2_LOGS_DIR", "logs")
+RESULTS_DIR = os.environ.get("P2_RESULTS_DIR", "results")
 
 SLEEP_SEC = 5.0
 
@@ -115,7 +125,7 @@ def main() -> None:
         "--experiments",
         nargs="+",
         default=["baseline", "scale", "box_target_strong", "qpos_strong", "no_floor_strong"],
-        choices=sorted(EXPERIMENTS.keys()),
+        choices=sorted(EXPERIMENT_NAMES),
     )
     parser.add_argument("--episodes", type=int, default=10)
     parser.add_argument("--force", action="store_true", help="Перезапускать даже при наличии результатов")
